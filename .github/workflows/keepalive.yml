@@ -7,14 +7,15 @@ name: InstaBox keep-alive
 #   - ends the run WITHOUT a cooldown and resets the consecutive-pause counter,
 #   - restarts both timers (idle auto-pause + max-run),
 #   - preserves memory and processes.
-# Doing this every 90 minutes keeps the box effectively always-on for free.
+# Doing this every 15 minutes keeps the box effectively always-on for free:
+# each resume restarts both the runtime cap AND the 30-minute idle timer,
+# so the machine never sits idle-paused between cycles.
 
 on:
   schedule:
-    # Two entries alternate to give an exact 90-minute interval:
-    #   00:00, 03:00, 06:00, ...  and  01:30, 04:30, 07:30, ...  (UTC)
-    - cron: "0 0-22/3 * * *"
-    - cron: "30 1-23/3 * * *"
+    # Every 15 minutes (free plan's idle auto-pause is fixed at 30 min, so
+    # the cycle must stay under that; 15 min leaves margin for cron jitter).
+    - cron: "*/15 * * * *"
   workflow_dispatch: {} # manual trigger: Actions tab -> "Run workflow"
 
 permissions:
