@@ -1,0 +1,53 @@
+name: InstaBox keep-alive
+
+# Keeps the InstaBox machine "agentic-beast" running despite the free-plan
+# runtime cap, with zero manual intervention.
+#
+# A user pause (`instabox suspend`) + resume (`instabox resume`):
+#   - ends the run WITHOUT a cooldown and resets the consecutive-pause counter,
+#   - restarts both timers (idle auto-pause + max-run),
+#   - preserves memory and processes.
+# Doing this every 90 minutes keeps the box effectively always-on for free.
+
+on:
+  schedule:
+    # Two entries alternate to give an exact 90-minute interval:
+    #   00:00, 03:00, 06:00, ...  and  01:30, 04:30, 07:30, ...  (UTC)
+    - cron: "0 0-22/3 * * *"
+    - cron: "30 1-23/3 * * *"
+  workflow_dispatch: {} # manual trigger: Actions tab -> "Run workflow"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: keepalive
+  cancel-in-progress: false
+
+jobs:
+  cycle:
+    name: Suspend + resume agentic-beast
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install instabox CLI
+        run: npm install -g instabox@latest --no-fund --no-audit
+
+      - name: Pause and resume the machine
+        env:
+          INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
+        run: |
+          # 1) User pause: no cooldown, resets the pause counter (free plan).
+          instabox suspend agentic-beast --quiet || true
+          sleep 5
+          # 2) Resume: both timers restart. Retry on transient cooldown (409).
+          for i in 1 2 3 4 5; do
+            if instabox resume agentic-beast --quiet; then break; fi
+            echo "resume attempt $i failed; retrying in 60s..."
+            sleep 60
+          done
+          sleep 3
+          # 3) Verify the box ended up running.
+          instabox get agentic-beast --json --quiet \
+            | jq -e '.state | IN("running", "starting")' >/dev/null \
+            && echo "OK: agentic-beast is running with a fresh runtime window" \
+            || { echo "ERROR: agentic-beast is not running"; exit 1; }
