@@ -1,21 +1,27 @@
 name: InstaBox keep-alive
 
 # Keeps the InstaBox machine "agentic-beast" running despite the free-plan
-# runtime cap, with zero manual intervention.
+# limits, with zero manual intervention.
 #
-# A user pause (`instabox suspend`) + resume (`instabox resume`):
-#   - ends the run WITHOUT a cooldown and resets the consecutive-pause counter,
-#   - restarts both timers (idle auto-pause + max-run),
-#   - preserves memory and processes.
-# Doing this every 15 minutes keeps the box effectively always-on for free:
-# each resume restarts both the runtime cap AND the 30-minute idle timer,
-# so the machine never sits idle-paused between cycles.
+# Why this exists (learned the hard way):
+# - Free plan idle auto-pause is FIXED at 30 min and cannot be turned off.
+# - Free plan runtime cap is 120 min/run (grows with use up to 480 min).
+# - A RUNTIME pause (max_run) triggers a cooldown (5-20m, then 60-75m, then
+#   120-135m back-to-back) — during cooldown resume/wake returns 409 and the
+#   machine won't come up. A USER pause (instabox suspend) has NO cooldown and
+#   resets the consecutive-pause counter; resume restarts both timers and
+#   preserves memory/processes.
+# - GitHub Actions scheduled runs can be delayed or skipped, so we must also
+#   recover from a paused+cooldown state (wait out cooldown, then resume).
+#
+# Strategy: every 10 minutes, reset timers if running; if paused (idle or
+# max_run cooldown), wait out any cooldown and resume. This keeps the box
+# effectively always-on.
 
 on:
   schedule:
-    # Every 15 minutes (free plan's idle auto-pause is fixed at 30 min, so
-    # the cycle must stay under that; 15 min leaves margin for cron jitter).
-    - cron: "*/15 * * * *"
+    # Every 10 minutes (well under the 30-min idle auto-pause).
+    - cron: "*/10 * * * *"
   workflow_dispatch: {} # manual trigger: Actions tab -> "Run workflow"
 
 permissions:
@@ -27,28 +33,88 @@ concurrency:
 
 jobs:
   cycle:
-    name: Suspend + resume agentic-beast
+    name: Keep agentic-beast alive
     runs-on: ubuntu-latest
+    timeout-minutes: 150 # allows waiting out a max cooldown (up to ~135 min)
     steps:
       - name: Install instabox CLI
         run: npm install -g instabox@latest --no-fund --no-audit
 
-      - name: Pause and resume the machine
+      - name: Keep machine running (reset timers / recover from pause+cooldown)
         env:
           INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
+          BOX: agentic-beast
+        shell: bash
         run: |
-          # 1) User pause: no cooldown, resets the pause counter (free plan).
-          instabox suspend agentic-beast --quiet || true
+          set -euo pipefail
+
+          get_state() {
+            instabox get "$BOX" --json --quiet 2>/dev/null | jq -r '.state // "unknown"'
+          }
+          get_cooldown() {
+            instabox get "$BOX" --json --quiet 2>/dev/null | jq -r '.cooldownUntil // empty'
+          }
+          wait_cooldown() {
+            local cd now until wait_s
+            cd="$(get_cooldown)"
+            if [ -n "$cd" ]; then
+              now=$(date -u +%s)
+              until=$(date -u -d "$cd" +%s 2>/dev/null || echo 0)
+              wait_s=$((until - now + 15))
+              if [ "$wait_s" -gt 0 ] && [ "$wait_s" -lt 9000 ]; then
+                echo "Cooldown active until $cd (~${wait_s}s). Waiting it out..."
+                sleep "$wait_s"
+              fi
+            fi
+          }
+          do_resume() {
+            local i
+            for i in 1 2 3 4 5 6 7 8; do
+              wait_cooldown
+              if instabox resume "$BOX" --quiet; then
+                echo "Resume succeeded."
+                return 0
+              fi
+              echo "Resume attempt $i failed; retrying in 60s..."
+              sleep 60
+            done
+            return 1
+          }
+
+          state="$(get_state)"
+          echo "Current state: $state"
+
+          case "$state" in
+            running|starting)
+              # User pause ends the run with NO cooldown and resets the
+              # consecutive-pause counter; it also restarts the idle timer.
+              echo "Running -> suspend+resume to reset runtime & idle timers."
+              instabox suspend "$BOX" --quiet || true
+              sleep 5
+              do_resume
+              ;;
+            suspended|paused)
+              # Paused by idle timer or by max_run (may be under cooldown).
+              echo "Paused -> waiting for any cooldown, then resuming."
+              do_resume
+              ;;
+            stopped)
+              echo "Stopped -> starting."
+              instabox start "$BOX" --quiet || instabox start "$BOX" || true
+              ;;
+            *)
+              echo "State '$state' -> attempting resume/start."
+              do_resume || instabox start "$BOX" --quiet || true
+              ;;
+          esac
+
           sleep 5
-          # 2) Resume: both timers restart. Retry on transient cooldown (409).
-          for i in 1 2 3 4 5; do
-            if instabox resume agentic-beast --quiet; then break; fi
-            echo "resume attempt $i failed; retrying in 60s..."
-            sleep 60
-          done
-          sleep 3
-          # 3) Verify the box ended up running.
-          instabox get agentic-beast --json --quiet \
-            | jq -e '.state | IN("running", "starting")' >/dev/null \
-            && echo "OK: agentic-beast is running with a fresh runtime window" \
-            || { echo "ERROR: agentic-beast is not running"; exit 1; }
+          final="$(get_state)"
+          echo "Final state: $final"
+          if [ "$final" = "running" ] || [ "$final" = "starting" ]; then
+            echo "OK: $BOX is $final with fresh timers."
+          else
+            echo "ERROR: $BOX is $final (not running)"
+            instabox get "$BOX" --json --quiet || true
+            exit 1
+          fi
