@@ -3,25 +3,34 @@ name: InstaBox keep-alive
 # Keeps the InstaBox machine "agentic-beast" running despite the free-plan
 # limits, with zero manual intervention.
 #
-# Why this exists (learned the hard way):
+# Why this exists (learned the hard way — keep these notes intact):
 # - Free plan idle auto-pause is FIXED at 30 min and cannot be turned off.
-# - Free plan runtime cap is 120 min/run (grows with use up to 480 min).
+#   "Idle" = no agent working, no terminal use, little CPU.
+# - Free plan runtime cap starts at 120 min/run (grows with use up to 480).
 # - A RUNTIME pause (max_run) triggers a cooldown (5-20m, then 60-75m, then
 #   120-135m back-to-back) — during cooldown resume/wake returns 409 and the
 #   machine won't come up. A USER pause (instabox suspend) has NO cooldown and
 #   resets the consecutive-pause counter; resume restarts both timers and
-#   preserves memory/processes.
-# - GitHub Actions scheduled runs can be delayed or skipped, so we must also
-#   recover from a paused+cooldown state (wait out cooldown, then resume).
+#   preserves memory/processes, so anything running on the box (and its
+#   instructions/state) survives every cycle.
+# - GitHub Actions scheduled runs can be delayed or skipped, so recovery is
+#   STATE-based, not cron-based: a missed cycle is caught by the next check.
+# - InstaBox can apply an abuse lock for repeated keep-alive on the free plan
+#   (cooldownReason: abuse_proxy, e.g. 24h). Long cooldowns are NOT waited out
+#   inside a job — the run reports "waiting" and the next run retries.
 #
-# Strategy: every 10 minutes, reset timers if running; if paused (idle or
-# max_run cooldown), wait out any cooldown and resume. This keeps the box
-# effectively always-on.
+# Cadence (per HK, 2026-12-27):
+# - Every 5 minutes: check the machine. If it is paused/stopped, resume it at
+#   once (waiting out any cooldown up to 2h first).
+# - Every 110 minutes (1h50m): a full "resume and play" cycle — suspend +
+#   resume — so the idle (30m) and runtime (max-run) timers reset well before
+#   they can fire. The timestamp of the last cycle is kept in the Actions
+#   cache (.last-cycle), so nothing is lost between runs.
 
 on:
   schedule:
-    # Every 10 minutes (well under the 30-min idle auto-pause).
-    - cron: "*/10 * * * *"
+    # Every 5 minutes: check the box; resume immediately if it is paused.
+    - cron: "*/5 * * * *"
   workflow_dispatch: {} # manual trigger: Actions tab -> "Run workflow"
 
 permissions:
@@ -35,15 +44,25 @@ jobs:
   cycle:
     name: Keep agentic-beast alive
     runs-on: ubuntu-latest
-    timeout-minutes: 150 # allows waiting out a max cooldown (up to ~135 min)
+    timeout-minutes: 180 # allows waiting out a max cooldown (up to ~135 min)
     steps:
       - name: Install instabox CLI
         run: npm install -g instabox@latest --no-fund --no-audit
 
-      - name: Keep machine running (reset timers / recover from pause+cooldown)
+      - name: Restore last-cycle timestamp
+        uses: actions/cache@v4
+        with:
+          path: .last-cycle
+          key: keepalive-${{ github.run_id }}
+          restore-keys: |
+            keepalive-
+
+      - name: Check machine (resume if paused) / full cycle every 110 min
         env:
           INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
           BOX: agentic-beast
+          FULL_CYCLE_MINUTES: "110"
+          MAX_COOLDOWN_WAIT_SECONDS: "7200"
         shell: bash
         run: |
           set -euo pipefail
@@ -54,67 +73,115 @@ jobs:
           get_cooldown() {
             instabox get "$BOX" --json --quiet 2>/dev/null | jq -r '.cooldownUntil // empty'
           }
-          wait_cooldown() {
-            local cd now until wait_s
+          cooldown_wait_seconds() {
+            # Seconds left on cooldownUntil (0 when there is none / it passed).
+            local cd now until s
             cd="$(get_cooldown)"
-            if [ -n "$cd" ]; then
-              now=$(date -u +%s)
-              until=$(date -u -d "$cd" +%s 2>/dev/null || echo 0)
-              wait_s=$((until - now + 15))
-              if [ "$wait_s" -gt 0 ] && [ "$wait_s" -lt 9000 ]; then
-                echo "Cooldown active until $cd (~${wait_s}s). Waiting it out..."
-                sleep "$wait_s"
-              fi
+            if [ -z "$cd" ]; then
+              echo 0
+              return
             fi
+            now=$(date -u +%s)
+            until=$(date -u -d "$cd" +%s 2>/dev/null || echo 0)
+            s=$((until - now + 15))
+            if [ "$s" -gt 0 ]; then echo "$s"; else echo 0; fi
           }
           do_resume() {
-            local i
-            for i in 1 2 3 4 5 6 7 8; do
-              wait_cooldown
+            # Exit 0 = resumed; 2 = long cooldown, retry on the next run; 1 = failed.
+            local attempt s
+            for attempt in 1 2 3; do
               if instabox resume "$BOX" --quiet; then
                 echo "Resume succeeded."
                 return 0
               fi
-              echo "Resume attempt $i failed; retrying in 60s..."
-              sleep 60
+              s="$(cooldown_wait_seconds)"
+              if [ "$s" -gt "$MAX_COOLDOWN_WAIT_SECONDS" ]; then
+                echo "Long cooldown (~${s}s, e.g. an abuse lock) — not waiting it out here;"
+                echo "the next scheduled run will resume the machine once it expires."
+                return 2
+              elif [ "$s" -gt 0 ]; then
+                echo "Cooldown active for ~${s}s. Waiting it out..."
+                sleep "$s"
+              else
+                echo "Resume attempt $attempt failed (no cooldown info); retrying in 60s..."
+                sleep 60
+              fi
             done
             return 1
           }
 
+          # When was the last full resume+play cycle? (epoch seconds; 0 = never)
+          last_cycle=0
+          if [ -f .last-cycle ]; then
+            last_cycle="$(tr -dc '0-9' < .last-cycle)"
+            if [ -z "$last_cycle" ]; then last_cycle=0; fi
+          fi
+          now=$(date -u +%s)
+          if [ "$last_cycle" -gt 0 ]; then
+            elapsed_min=$(( (now - last_cycle) / 60 ))
+          else
+            elapsed_min=$FULL_CYCLE_MINUTES # never tracked -> treat as due
+          fi
+          echo "Minutes since last full cycle: $elapsed_min (threshold: $FULL_CYCLE_MINUTES)"
+
+          rc=0
+          acted=no
           state="$(get_state)"
           echo "Current state: $state"
 
           case "$state" in
             running|starting)
-              # User pause ends the run with NO cooldown and resets the
-              # consecutive-pause counter; it also restarts the idle timer.
-              echo "Running -> suspend+resume to reset runtime & idle timers."
-              instabox suspend "$BOX" --quiet || true
-              sleep 5
-              do_resume
+              if [ "$elapsed_min" -ge "$FULL_CYCLE_MINUTES" ]; then
+                echo "Due for a full resume+play cycle: suspend + resume (resets both timers)."
+                instabox suspend "$BOX" --quiet || true
+                sleep 5
+                do_resume || rc=$?
+                if [ "$rc" -eq 0 ]; then acted=yes; fi
+              else
+                echo "Running with fresh timers (< $FULL_CYCLE_MINUTES min) — nothing to do."
+              fi
               ;;
             suspended|paused)
-              # Paused by idle timer or by max_run (may be under cooldown).
+              # Paused by the idle timer or by max_run (may be under cooldown).
               echo "Paused -> waiting for any cooldown, then resuming."
-              do_resume
+              do_resume || rc=$?
+              if [ "$rc" -eq 0 ]; then acted=yes; fi
               ;;
             stopped)
               echo "Stopped -> starting."
               instabox start "$BOX" --quiet || instabox start "$BOX" || true
+              acted=yes
+              s="$(cooldown_wait_seconds)"
+              if [ "$s" -gt "$MAX_COOLDOWN_WAIT_SECONDS" ]; then rc=2; fi
               ;;
             *)
-              echo "State '$state' -> attempting resume/start."
-              do_resume || instabox start "$BOX" --quiet || true
+              echo "State '$state' -> attempting resume, then start as fallback."
+              do_resume || rc=$?
+              if [ "$rc" -eq 1 ]; then
+                instabox start "$BOX" --quiet || true
+              elif [ "$rc" -eq 0 ]; then
+                acted=yes
+              fi
               ;;
           esac
 
           sleep 5
           final="$(get_state)"
           echo "Final state: $final"
+
           if [ "$final" = "running" ] || [ "$final" = "starting" ]; then
-            echo "OK: $BOX is $final with fresh timers."
+            # Stamp the cycle time only when we actually (re)started the box, so
+            # the next full cycle lands ~110 min after this one.
+            if [ "$acted" = "yes" ]; then
+              date -u +%s > .last-cycle
+              echo "OK: $BOX is $final with fresh timers; cycle timestamp recorded."
+            else
+              echo "OK: $BOX is $final (timers still fresh — no cycle needed this run)."
+            fi
+          elif [ "$rc" -eq 2 ]; then
+            echo "OK (waiting): $BOX is $final under a long cooldown; the next run retries."
           else
-            echo "ERROR: $BOX is $final (not running)"
+            echo "ERROR: $BOX is $final (not running, and no long cooldown to wait for)"
             instabox get "$BOX" --json --quiet || true
             exit 1
           fi
